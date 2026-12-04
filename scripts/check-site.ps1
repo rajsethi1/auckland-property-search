@@ -6,8 +6,10 @@
   Zoning is the OPERATIVE Unitary Plan base zone; proposed plan changes are not reflected.
   Checks are a point test at the coordinates — a flood plain crossing the back of a site can be missed.
 #>
-param([string]$Address, [double]$Lat = 0, [double]$Lon = 0, [string]$InputCsv, [string]$JsonLines, [switch]$FloodOnly)
+param([string]$Address, [double]$Lat = 0, [double]$Lon = 0, [string]$InputCsv, [string]$JsonLines, [switch]$FloodOnly, [switch]$LandslideOnly)
 # -FloodOnly: just the whole-parcel flood share ({id, flood_site}) — for re-checking flood on existing sites.
+# -LandslideOnly (or a CSV row with mode = slide): just {id, partial = 'landslide', landslide}; run-daily merges it into the
+#   site's cached check. A council column (ccc/sdc/wdc) picks the Canterbury council's layers.
 # -JsonLines <file>: with -InputCsv, append each result as one JSON line as soon as it's done (resumable; run-daily caches these).
 
 $ErrorActionPreference = 'Stop'
@@ -163,6 +165,140 @@ function Get-FloodShare($parcel) {
         } catch { $out[$k.Key] = 'lookup-failed' }
     }
     $out
+}
+
+# ---- Landslide: Auckland Council's regional landslide susceptibility maps (shallow and large-scale, published after the
+# 2023 storms), or the Christchurch District Plan slope hazard areas (Port Hills, chapter 5). The Selwyn and Waimakariri
+# plans have no landslide or slope-instability overlay. All are put on one scale so the page can filter on it.
+Add-Type -TypeDefinition @"
+using System; using System.Collections.Generic;
+public static class SlideGeo {
+    static object U(object o) { var ps = o as System.Management.Automation.PSObject; return ps != null ? ps.BaseObject : o; }
+    static object[] A(object o) { return (object[])U(o); }
+    static double D(object o) { return Convert.ToDouble(U(o)); }
+    // Which grid points fall inside one feature's rings (even-odd, so holes count out).
+    public static bool[] Inside(object[] pts, object[] rings, double x0, double y0, double x1, double y1) {
+        var e = new List<double[]>();
+        foreach (object ro in rings) { var r = A(ro); int n = r.Length; if (n == 0) continue;
+            for (int i = 0, j = n - 1; i < n; j = i++) {
+                var a = A(r[i]); var b = A(r[j]);
+                double ax = D(a[0]), ay = D(a[1]), bx = D(b[0]), by = D(b[1]);
+                if ((ay < y0 && by < y0) || (ay > y1 && by > y1) || (ax < x0 && bx < x0)) continue;
+                e.Add(new[] { ax, ay, bx, by }); } }
+        var res = new bool[pts.Length];
+        for (int k = 0; k < pts.Length; k++) { var p = A(pts[k]); double px = D(p[0]), py = D(p[1]); bool odd = false;
+            foreach (var s in e) if (((s[1] > py) != (s[3] > py)) && (px < (s[2] - s[0]) * (py - s[1]) / (s[3] - s[1]) + s[0])) odd = !odd;
+            res[k] = odd; }
+        return res;
+    }
+}
+"@
+$slideClasses = @('None', 'Very Low', 'Low', 'Moderate', 'High', 'Very High')
+# Christchurch's areas on the same scale: management area 1 of cliff collapse and rockfall, and mass movement area 3
+# (land still moving, Class III) highest; area 2 of each next; mass movement area 1 and the Remaining Slope Instability
+# Management Area (where the plan asks for a geotechnical assessment) as Moderate.
+$cccSlideRank = @{ 'Cliff Collapse Management Area 1' = 5; 'Rockfall Management Area 1' = 5; 'Mass Movement Management Area 3' = 5
+    'Cliff Collapse Management Area 2' = 4; 'Rockfall Management Area 2' = 4; 'Mass Movement Management Area 2' = 4
+    'Mass Movement Management Area 1' = 3; 'Remaining Slope Instability Management Area' = 3 }
+function Get-SlideLayers {
+    if (-not $CHC) { return @(
+        @{ name = 'Shallow'; url = "$base/Shallow_Landslide_Susceptibility/FeatureServer/0"; field = 'SusceptibilityValue'; where = '1=1'; big = $false },
+        @{ name = 'Large-scale'; url = "$base/Large_Scale_Landslide_Susceptibility/FeatureServer/0"; field = 'SusceptibilityValue'; where = '1=1'; big = $false }) }
+    # The Remaining Slope Instability Management Area is one 850 km outline round the Port Hills (a 2 MB download).
+    if ($script:council -eq 'ccc') { return @(@{ name = 'Port Hills slope hazard'; url = "$ccc/DistrictPlanB/FeatureServer/69"; field = 'Category'; where = 'RemovedByPlanChangeIdentifier IS NULL'; big = $true }) }
+    @()
+}
+# POST, as a big rural parcel's list of object ids is too long for a URL.
+function Get-SlideQuery([string]$url, [hashtable]$body) { $body.f = 'json'; Invoke-RestMethod "$url/query" -Method Post -Body $body }
+function Get-SlideRank($v) {
+    if ($CHC) { $r = $cccSlideRank["$v"]; if ($null -eq $r) { 3 } else { [int]$r } }
+    else { [math]::Max(0, [array]::IndexOf([object[]]$slideClasses, "$v")) }
+}
+# Class at the address point, and over the whole title parcel on the same ~400-point grid as the flood share: the level is
+# the worst class on 5%+ of the site (or at the address point). Small polygons (Auckland's 32 m shallow cells and slope
+# units, none longer than 20 km) are downloaded in one query; a huge outline (Christchurch's Port Hills-wide area) is tested with a "covers the whole
+# parcel box" query, then up to 12 point queries, instead of downloading it.
+function Get-Landslide($parcel, [double]$lon, [double]$lat) {
+    $layers = @(Get-SlideLayers)
+    if (-not $layers.Count) { return [ordered]@{ level = 'None'; pct = $null; point = 'None'; worst = 'None'; moderate_plus_pct = 0; area = $null; detail = $null
+        source = "No landslide map in the $(if ($script:council -eq 'sdc') { 'Selwyn' } else { 'Waimakariri' }) District Plan" } }
+    try {
+        $pts = @(); $x0 = 0; $y0 = 0; $x1 = 0; $y1 = 0
+        if ($parcel) {
+            $ring = $parcel.geometry.rings | Sort-Object { - (Get-RingArea $_) } | Select-Object -First 1
+            $xs = $ring | ForEach-Object { $_[0] }; $ys = $ring | ForEach-Object { $_[1] }
+            $x0 = ($xs | Measure-Object -Min).Minimum; $x1 = ($xs | Measure-Object -Max).Maximum; $y0 = ($ys | Measure-Object -Min).Minimum; $y1 = ($ys | Measure-Object -Max).Maximum
+            $step = [math]::Max(1, [math]::Sqrt(($x1 - $x0) * ($y1 - $y0) / 400))
+            $pts = @(for ($x = $x0 + $step / 2; $x -lt $x1; $x += $step) { for ($y = $y0 + $step / 2; $y -lt $y1; $y += $step) { if (Test-Inside $x $y $ring) { , @($x, $y) } } })
+        }
+        $n = $pts.Count; $best = New-Object int[] $n; $bestName = New-Object string[] $n
+        $ptRank = 0; $ptName = $null; $parts = @(); $env = "$x0,$y0,$x1,$y1"
+        foreach ($L in $layers) {
+            $w = [uri]::EscapeDataString($L.where); $fld = $L.field
+            $q = Invoke-RestMethod "$($L.url)/query?where=$w&geometry=$lon,$lat&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=$fld&returnGeometry=false&f=json"
+            if ($q.error) { throw 'point query failed' }
+            $lpt = 0; foreach ($f in @($q.features)) { $r = Get-SlideRank $f.attributes.$fld; if ($r -gt $lpt) { $lpt = $r }; if ($r -gt $ptRank) { $ptRank = $r; $ptName = "$($f.attributes.$fld)" } }
+            $rk = New-Object int[] $n; $nm = New-Object string[] $n
+            if ($n) {
+                # Outlines under 200 km come with their shapes in one query; longer ones (big = layer has them) are tested below.
+                $g = Get-SlideQuery $L.url @{ where = "($($L.where)) AND Shape__Length <= 200000"; geometry = $env; geometryType = 'esriGeometryEnvelope'; inSR = '2193'
+                    spatialRel = 'esriSpatialRelIntersects'; outFields = $fld; returnGeometry = 'true'; maxAllowableOffset = '0.5'; outSR = '2193' }
+                if ($g.error) { throw 'parcel query failed' }
+                $big = @()
+                if ($L.big) {
+                    $info = Get-SlideQuery $L.url @{ where = "($($L.where)) AND Shape__Length > 200000"; geometry = $env; geometryType = 'esriGeometryEnvelope'; inSR = '2193'; spatialRel = 'esriSpatialRelIntersects'; outFields = '*'; returnGeometry = 'false' }
+                    if ($info.error) { throw 'parcel query failed' }
+                    $oid = $info.objectIdFieldName; if (-not $oid) { $oid = 'OBJECTID' }
+                    $big = @($info.features)
+                }
+                foreach ($f in @($g.features)) {
+                    $r = Get-SlideRank $f.attributes.$fld; if ($r -le 0) { continue }
+                    $in = [SlideGeo]::Inside($pts, @($f.geometry.rings | ForEach-Object { , $_ }), $x0, $y0, $x1, $y1)
+                    for ($i = 0; $i -lt $n; $i++) { if ($in[$i] -and $r -gt $rk[$i]) { $rk[$i] = $r; $nm[$i] = "$($f.attributes.$fld)" } }
+                }
+                if ($big.Count) {
+                    $ids = ($big | ForEach-Object { $_.attributes.$oid }) -join ','
+                    $whole = Get-SlideQuery $L.url @{ objectIds = $ids; geometry = $env; geometryType = 'esriGeometryEnvelope'; inSR = '2193'; spatialRel = 'esriSpatialRelWithin'; outFields = "$oid,$fld"; returnGeometry = 'false' }
+                    if ($whole.error) { throw 'cover query failed' }
+                    $covered = @{}
+                    foreach ($f in @($whole.features)) { $covered["$($f.attributes.$oid)"] = 1; $r = Get-SlideRank $f.attributes.$fld
+                        for ($i = 0; $i -lt $n; $i++) { if ($r -gt $rk[$i]) { $rk[$i] = $r; $nm[$i] = "$($f.attributes.$fld)" } } }
+                    $rest = @($big | Where-Object { -not $covered["$($_.attributes.$oid)"] } | ForEach-Object { $_.attributes.$oid })
+                    if ($rest.Count) {
+                        $m = [math]::Min(12, $n)
+                        for ($s = 0; $s -lt $m; $s++) {
+                            $a = [int][math]::Floor($s * $n / $m); $b = [int][math]::Floor(($s + 1) * $n / $m); $p = $pts[[int][math]::Floor(($a + $b - 1) / 2)]
+                            $hq = Get-SlideQuery $L.url @{ objectIds = ($rest -join ','); geometry = "$($p[0]),$($p[1])"; geometryType = 'esriGeometryPoint'; inSR = '2193'; spatialRel = 'esriSpatialRelIntersects'; outFields = $fld; returnGeometry = 'false' }
+                            if ($hq.error) { throw 'sample query failed' }
+                            foreach ($f in @($hq.features)) { $r = Get-SlideRank $f.attributes.$fld
+                                for ($i = $a; $i -lt $b; $i++) { if ($r -gt $rk[$i]) { $rk[$i] = $r; $nm[$i] = "$($f.attributes.$fld)" } } }
+                        }
+                    }
+                }
+            }
+            # This layer's line: Christchurch names each area with its share; Auckland gives the worst class on 5%+ of the site.
+            if ($CHC) {
+                $grp = @{}; for ($i = 0; $i -lt $n; $i++) { if ($nm[$i]) { $grp[$nm[$i]] = 1 + [int]$grp[$nm[$i]] } }
+                foreach ($k in @($grp.Keys | Sort-Object { - (Get-SlideRank $_) })) { $parts += "$k ($([math]::Round(100 * $grp[$k] / $n))% of site)" }
+                if (-not $n -and $lpt) { $parts += "$ptName (at the address point)" }
+            } else {
+                $lv = $lpt; for ($r = 5; $r -gt $lv; $r--) { if ($n -and 100 * @($rk | Where-Object { $_ -ge $r }).Count / $n -ge 5) { $lv = $r; break } }
+                $parts += "$($L.name): $($slideClasses[$lv])$(if ($n -and $lv) { " ($([math]::Round(100 * @($rk | Where-Object { $_ -ge $lv }).Count / $n))% of site)" })"
+            }
+            for ($i = 0; $i -lt $n; $i++) { if ($rk[$i] -gt $best[$i]) { $best[$i] = $rk[$i]; $bestName[$i] = $nm[$i] } }
+        }
+        $share = { param($r) if ($n) { 100 * @($best | Where-Object { $_ -ge $r }).Count / $n } else { 0 } }
+        $lvl = $ptRank; for ($r = 5; $r -gt $lvl; $r--) { if ((& $share $r) -ge 5) { $lvl = $r; break } }
+        $worst = $ptRank; if ($n) { $worst = [math]::Max($worst, ($best | Measure-Object -Maximum).Maximum) }
+        $area = $null
+        if ($CHC -and $lvl) { $area = @($bestName | Where-Object { $_ -and (Get-SlideRank $_) -eq $lvl } | Group-Object | Sort-Object Count -Descending | ForEach-Object { $_.Name }) | Select-Object -First 1; if (-not $area) { $area = $ptName } }
+        [ordered]@{
+            level = $slideClasses[$lvl]; pct = $(if ($n -and $lvl) { [math]::Round((& $share $lvl)) } else { $null })
+            point = $slideClasses[$ptRank]; worst = $slideClasses[[int]$worst]; moderate_plus_pct = $(if ($n) { [math]::Round((& $share 3)) } else { $null })
+            area = $area; detail = $(if ($parts.Count) { $parts -join '; ' } else { $null })
+            source = $(if ($CHC) { 'Christchurch District Plan slope hazard areas' } else { 'Auckland Council landslide susceptibility (shallow and large-scale)' })
+        }
+    } catch { $m = ("$_" -replace '\s+', ' ').Trim(); [ordered]@{ level = 'lookup-failed'; error = $m.Substring(0, [math]::Min(160, $m.Length)) } }
 }
 
 # Nearest pipe of each network to the title boundary: 0 m = crosses the site.
@@ -609,13 +745,15 @@ function Check-Site([string]$id, [string]$addr, [double]$lat, [double]$lon) {
         land              = $(if ($t) { Get-SiteShape $t $lat $lon } else { 'no parcel' })
         power_lines       = $(if ($t) { Get-PowerLines $t } else { 'no parcel' })
         flood_site        = $(if ($t) { Get-FloodShare $t } else { 'no parcel' })
+        landslide         = Get-Landslide $t $lon $lat
     }
 }
 
 if ($InputCsv -and $JsonLines) {
     foreach ($r in Import-Csv $InputCsv) {
         $la = if ($r.lat) { [double]$r.lat } else { 0 }; $lo = if ($r.lon) { [double]$r.lon } else { 0 }
-        $res = try { if ($FloodOnly) { $t = Get-Title $lo $la; [ordered]@{ id = $r.id; flood_site = $(if ($t) { Get-FloodShare $t } else { 'no parcel' }) } } else { Check-Site $r.id $r.address $la $lo } } catch { [ordered]@{ id = $r.id; address = $r.address; error = "$_" } }
+        $res = try { if ($LandslideOnly -or $r.mode -eq 'slide') { if ($CHC) { $script:council = $(if ($r.council) { "$($r.council)" } else { 'ccc' }) }; $t = Get-Title $lo $la; [ordered]@{ id = $r.id; partial = 'landslide'; landslide = Get-Landslide $t $lo $la } }
+                     elseif ($FloodOnly) { $t = Get-Title $lo $la; [ordered]@{ id = $r.id; flood_site = $(if ($t) { Get-FloodShare $t } else { 'no parcel' }) } } else { Check-Site $r.id $r.address $la $lo } } catch { [ordered]@{ id = $r.id; address = $r.address; error = "$_" } }
         [IO.File]::AppendAllText($JsonLines, ($res | ConvertTo-Json -Depth 8 -Compress) + "`n", (New-Object Text.UTF8Encoding($false)))
     }
 } elseif ($InputCsv) {

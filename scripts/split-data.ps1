@@ -33,6 +33,7 @@ foreach ($p in @($d.shortlist)) {
     if ($p.numbers) { $s.numbers = [ordered]@{ weekly_rent = Num $p.numbers.weekly_rent } }
     if ($p.growth) { $s.growth = [ordered]@{ outlook_5y_pct = Num $p.growth.outlook_5y_pct } }
     if ($p.power_lines) { $s.power_lines = [ordered]@{ level = $p.power_lines.level } }
+    if ($p.landslide -and $p.landslide -isnot [string]) { $s.landslide = [ordered]@{ level = $p.landslide.level; pct = Num $p.landslide.pct } }
     if ($p.state_housing) { $s.state_housing = [ordered]@{ level = $p.state_housing.level } }
     if ($p.schools) { $s.schools = [ordered]@{ secondary = SlimSchools $p.schools.secondary; primary = SlimSchools $p.schools.primary } }
     if ($p.land -and $p.land -isnot [string]) { $s.land = [ordered]@{ position = $p.land.position } }

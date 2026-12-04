@@ -9,7 +9,7 @@ $Short = -not $Full
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.Encoding]::UTF8
 # Data folder: HUNT_ROOT when set (the cloud run), else the local folder.
-function HuntRoot { if ($env:HUNT_ROOT) { $env:HUNT_ROOT } else { 'C:\Claude\Personal\property-hunt' } }
+function HuntRoot { if ($env:HUNT_ROOT) { $env:HUNT_ROOT } else { 'D:\Claude\Personal\property-hunt' } }
 $reports = "$(HuntRoot)\reports"
 $run = [IO.File]::ReadAllText((Join-Path $reports "$Date.json"), $utf8) | ConvertFrom-Json
 $cfg = [IO.File]::ReadAllText("$(HuntRoot)\config.json", $utf8) | ConvertFrom-Json
@@ -69,7 +69,7 @@ function Row($p) {
     "<tr><td>$($p.score)</td><td><a href=`"$(Enc $p.url)`">$(Enc $p.address)</a></td><td>$(Money $p.pricing.expected)<br>$(Enc $p.pricing.fit)</td>" +
     "<td>$($p.land_m2) m²<br>$(Enc (("$($p.zone)") -replace 'Residential - ','' -replace ' Zone','' -replace 'Terrace Housing and Apartment Building','THAB' -replace 'Mixed Housing ','MH '))$(if ($p.land -and $p.land -isnot [string]) { '<br>' + (Enc $p.land.shape) + $(if ($p.land.access_width_m) { ", $($p.land.access_width_m) m driveway" } elseif ($p.land.frontage_m) { ", $($p.land.frontage_m) m front" }) })</td>" +
     "<td>$(if ($tr) { "$($tr.cbd_km) km" })</td><td>$(if ($tr -and $tr.train) { "$(Enc $tr.train.name) $(Dist $tr.train.distance_m)" })</td>" +
-    "<td>$(if ($sec) { "$(Enc $sec.name) ($(Enc $sec.band))" })</td><td>$(Enc $p.state_housing.level)</td><td>$(if ($p.flood) { Enc $p.flood } else { 'None' })$(if ("$($p.power_lines.level)" -match 'Over|corridor|40 m') { "<br><b>HV power line: $(Enc $p.power_lines.level)</b>" })</td><td>$(if ($p.slope -and -not $p.slope.error) { "$(Enc $p.slope.class) ($($p.slope.fall_m) m)" } else { '—' })</td><td>$(Enc ((@($p.sale_type) | Where-Object { $_ }) -join ', '))</td><td>$(Pct $p.growth.outlook_5y_pct)</td></tr>"
+    "<td>$(if ($sec) { "$(Enc $sec.name) ($(Enc $sec.band))" })</td><td>$(Enc $p.state_housing.level)</td><td>$(if ($p.flood) { Enc $p.flood } else { 'None' })$(if ("$($p.power_lines.level)" -match 'Over|corridor|40 m') { "<br><b>HV power line: $(Enc $p.power_lines.level)</b>" })$(if ("$($p.landslide.level)" -match '^(Moderate|High|Very High)$') { "<br>Landslide: $(Enc $p.landslide.level)" })</td><td>$(if ($p.slope -and -not $p.slope.error) { "$(Enc $p.slope.class) ($($p.slope.fall_m) m)" } else { '—' })</td><td>$(Enc ((@($p.sale_type) | Where-Object { $_ }) -join ', '))</td><td>$(Pct $p.growth.outlook_5y_pct)</td></tr>"
 }
 $rowHead = '<table border="1" cellpadding="4" cellspacing="0"><tr><th>Score</th><th>Address (listing)</th><th>Expected price</th><th>Land / zone</th><th>To CBD</th><th>Nearest train</th><th>Secondary school</th><th>State housing</th><th>Flood</th><th>Slope</th><th>Sale type</th><th>5-yr growth</th></tr>'
 

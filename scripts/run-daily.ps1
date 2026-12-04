@@ -1,7 +1,7 @@
 ﻿<#
   The whole daily hunt in one script — no browser, no model tokens. Prints a short summary only.
   Usage:  powershell -NoProfile -ExecutionPolicy Bypass -File run-daily.ps1 [-Weekly] [-Date yyyy-MM-dd]
-  Inputs (C:\Claude\Personal\property-hunt\):
+  Inputs (D:\Claude\Personal\property-hunt\):
     config.json, seen.json, market-ratios.json, market-growth.json, slopes.json (LiDAR results cache),
     shortlist.json   ← starred listing ids, written by Claude from the page's db before running (["4302...", ...])
     market-note.txt  ← optional two-line market update for the email
@@ -17,7 +17,7 @@ $ErrorActionPreference = 'Continue'
 $started = Get-Date; $budgetMin = if ($env:HUNT_MINUTES) { [int]$env:HUNT_MINUTES } else { 270 }
 function MinLeft { $budgetMin - ((Get-Date) - $started).TotalMinutes }
 # Data folder: HUNT_ROOT when set (the cloud run), else the local folder.
-function HuntRoot { if ($env:HUNT_ROOT) { $env:HUNT_ROOT } else { 'C:\Claude\Personal\property-hunt' } }
+function HuntRoot { if ($env:HUNT_ROOT) { $env:HUNT_ROOT } else { 'D:\Claude\Personal\property-hunt' } }
 $root = (HuntRoot); $sk = $PSScriptRoot; $utf8 = [Text.Encoding]::UTF8
 $UA = @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36' }
 $API = 'https://platform.realestate.co.nz/search/v1'
@@ -135,7 +135,12 @@ Log "Search: $($found.Count) active listings in $cityName$(if ($total) { " (real
 # Site checks are cached one JSON line per site in site-checks.jsonl, so a stopped run resumes where it left off.
 $checked = @{}; $errored = @{}; $cacheF = "$root\site-checks.jsonl"
 function IsErrLine($ln) { $ln -match '^\{"id":"[^"]*","address":"(?:[^"\\]|\\.)*","error":' }
-function LoadChecks($files) { foreach ($cf in @($files)) { if (-not (Test-Path $cf)) { continue }; foreach ($ln in [IO.File]::ReadAllLines($cf, $utf8)) { if ($ln.Trim()) { try { $x = $ln | ConvertFrom-Json; $i = "$($x.id)"; if ($x.error) { $errored[$i] = 1 } else { $checked[$i] = $x } } catch {} } } } }
+# A landslide-only line ({id, partial: "landslide", landslide}) is merged into the site's check; $slideMerged lists those
+# sites so the cache is rewritten with the merged record.
+$slideMerged = @{}
+function LoadChecks($files) { foreach ($cf in @($files)) { if (-not (Test-Path $cf)) { continue }; foreach ($ln in [IO.File]::ReadAllLines($cf, $utf8)) { if ($ln.Trim()) { try { $x = $ln | ConvertFrom-Json; $i = "$($x.id)"
+    if ($x.partial -eq 'landslide') { if ($checked[$i] -and $x.landslide) { $checked[$i] | Add-Member landslide $x.landslide -Force; $slideMerged[$i] = 1 } }
+    elseif ($x.error) { $errored[$i] = 1 } else { $checked[$i] = $x; $slideMerged.Remove($i) } } catch {} } } } }
 # Worker files left by a stopped run go into the main cache first.
 foreach ($f in @(Get-ChildItem "$root\site-checks-*.jsonl" -ErrorAction SilentlyContinue)) { [IO.File]::AppendAllText($cacheF, [IO.File]::ReadAllText($f.FullName, $utf8), $utf8); Remove-Item $f.FullName }
 LoadChecks $cacheF
@@ -143,6 +148,9 @@ LoadChecks $cacheF
 # can sit on the neighbour's title (45 Avondale Rd read a next-door cross lease), so those are redone once; until then
 # the old result is shown.
 function Fresh($id) { $c = $checked[$id]; $c -and [int]$c.addr_check -ge 2 }
+# Landslide was added to the checks in Dec 2026: a current check without it (or whose lookup failed) gets just the
+# landslide layers looked up (~3 s a site instead of a full ~18 s re-check), after the full checks in the queue.
+function NeedsSlide($id) { (Fresh $id) -and ($null -eq $checked[$id].landslide -or "$($checked[$id].landslide.level)" -eq 'lookup-failed') }
 # A listing not found by the walk (HTML backup or -SkipSearch) needs its record from the API.
 foreach ($id in @($found.Keys)) { if (-not $attrs[$id] -and (MinLeft) -gt $reserve + 30) { $a = (GetJson "$API/listings/$id").data.attributes; if ($a -and "$($a.'listing-status')" -eq 'active') { $attrs[$id] = Slim $a } } }
 # Work = every active listing except those already on the page with a current check (those are carried in step 6).
@@ -157,19 +165,24 @@ foreach ($id in $work) {
     elseif ($errored.ContainsKey($id)) { $q4.Add($id) } else { $q1.Add($id) }
 }
 $todo = @(@($q1 | Sort-Object { "$($attrs[$_].'published-date')" } -Descending) + @($q2) + @($q3) + @($q4))
-Log "To do: $($work.Count) listings to build, $($todo.Count) site checks waiting ($($q1.Count) never checked, $($q2.Count + $q3.Count) old map-pin checks to redo, $($q4.Count) failed before)"
+$qS = @($found.Keys | Where-Object { NeedsSlide $_ })
+Log "To do: $($work.Count) listings to build, $($todo.Count) site checks waiting ($($q1.Count) never checked, $($q2.Count + $q3.Count) old map-pin checks to redo, $($q4.Count) failed before), $($qS.Count) landslide look-ups"
 
 # ---------- 4. Site checks (background) + property facts (meanwhile) ----------
 # Uncached sites are split across 6 parallel check-site workers (~18 s per site each, so ~20 sites a minute); they run
 # until the time budget's last $reserve minutes. Whatever isn't reached stays listed as checks pending.
 function AddrOf($a) { (("$($a.address.'full-address')" -split ',')[0..1] -join ',').Trim() }
 $procs = @(); $nW = 0
-if ($todo.Count -and (MinLeft) -gt $reserve + 5) {
+# Jobs in queue order: full checks (never checked, old map-pin), landslide look-ups, then full checks that failed before.
+$jobs = @(@($q1 | Sort-Object { "$($attrs[$_].'published-date')" } -Descending) + @($q2) + @($q3) | ForEach-Object { $a = $attrs[$_]; [pscustomobject]@{ id = $_; address = "$(AddrOf $a), $cityName"; lat = "$($a.address.latitude)"; lon = "$($a.address.longitude)"; mode = ''; council = '' } })
+$jobs += @($qS | ForEach-Object { $c = $checked[$_]; [pscustomobject]@{ id = $_; address = "$($c.address)"; lat = "$($c.lat)"; lon = "$($c.lon)"; mode = 'slide'; council = "$($c.council)" } })
+$jobs += @($q4 | ForEach-Object { $a = $attrs[$_]; [pscustomobject]@{ id = $_; address = "$(AddrOf $a), $cityName"; lat = "$($a.address.latitude)"; lon = "$($a.address.longitude)"; mode = ''; council = '' } })
+if ($jobs.Count -and (MinLeft) -gt $reserve + 5) {
     # $nW, not $W: PowerShell names are case-insensitive, so $W and a loop's $w would be one variable.
-    $nW = [math]::Min(6, $todo.Count)
+    $nW = [math]::Min(6, $jobs.Count)
     for ($w = 0; $w -lt $nW; $w++) {
         $csv = "$env:TEMP\hunt-sites-$w.csv"
-        @(for ($i = $w; $i -lt $todo.Count; $i += $nW) { $a = $attrs[$todo[$i]]; [pscustomobject]@{ id = $todo[$i]; address = "$(AddrOf $a), $cityName"; lat = "$($a.address.latitude)"; lon = "$($a.address.longitude)" } }) | Export-Csv $csv -NoTypeInformation -Encoding UTF8
+        @(for ($i = $w; $i -lt $jobs.Count; $i += $nW) { $jobs[$i] }) | Export-Csv $csv -NoTypeInformation -Encoding UTF8
         $procs += Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$sk\check-site.ps1`"", '-InputCsv', "`"$csv`"", '-JsonLines', "`"$root\site-checks-$w.jsonl`"" -WindowStyle Hidden -PassThru
     }
 }
@@ -244,11 +257,13 @@ if ($procs.Count) {
 # One line per site in the cache (its newest good result), so re-checks don't make it grow.
 if (Test-Path $cacheF) {
     $keepL = [ordered]@{}
-    foreach ($ln in [IO.File]::ReadAllLines($cacheF, $utf8)) { if ($ln -match '^\{"id":"([^"]*)"') { $i = $Matches[1]; if (-not (IsErrLine $ln) -or -not $keepL.Contains($i) -or (IsErrLine $keepL[$i])) { $keepL[$i] = $ln } } }
+    foreach ($ln in [IO.File]::ReadAllLines($cacheF, $utf8)) { if ($ln -match '^\{"id":"([^"]*)"' -and $ln -notmatch '^\{"id":"[^"]*","partial":') { $i = $Matches[1]; if (-not (IsErrLine $ln) -or -not $keepL.Contains($i) -or (IsErrLine $keepL[$i])) { $keepL[$i] = $ln } } }
+    # Landslide look-ups: the site's line becomes its check with the landslide result merged in.
+    foreach ($i in @($slideMerged.Keys)) { if ($keepL.Contains($i) -and $checked[$i]) { $keepL[$i] = $checked[$i] | ConvertTo-Json -Depth 8 -Compress } }
     if ($keepL.Count) { [IO.File]::WriteAllText("$cacheF.tmp", (($keepL.Values -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false))); Move-Item "$cacheF.tmp" $cacheF -Force }
 }
 $doneToday = @($todo | Where-Object { Fresh $_ }).Count
-Log "Site checks: $doneToday of $($todo.Count) done today ($([math]::Round(((Get-Date) - $started).TotalMinutes)) min in)"
+Log "Site checks: $doneToday of $($todo.Count) done today, $(@($qS | Where-Object { -not (NeedsSlide $_) }).Count) of $($qS.Count) landslide look-ups ($([math]::Round(((Get-Date) - $started).TotalMinutes)) min in)"
 
 # Flood: worst layer that touches the whole parcel (flood_site, % of site area), else the old address-point test.
 function FloodText($c) {
@@ -261,6 +276,15 @@ function FloodText($c) {
     }
     ''
 }
+
+# Landslide: Moderate or worse on the site gets a flag. Information only: build-report takes no points off for it.
+function SlideFlag($ls) {
+    if (-not $ls -or $ls -is [string] -or "$($ls.level)" -notin 'Moderate', 'High', 'Very High') { return $null }
+    $pc = if ("$($ls.pct)" -match '^\d+$') { " ($($ls.pct)% of site)" } else { '' }
+    if ($ls.area) { "Port Hills slope hazard: $($ls.area)$pc, rated $($ls.level). Council will likely want a geotech report" }
+    else { "Landslide susceptibility: $($ls.level)$pc. Council will likely want a geotech report" }
+}
+$slideFlagRe = '^(Landslide susceptibility|Port Hills slope hazard):'
 
 # ---------- 5. Apply rules + auto-write the angle/why/questions ----------
 $great = 'High'; $bandRank = @{ High = 3; Medium = 2; Low = 1 }
@@ -323,6 +347,7 @@ foreach ($id in $work) {
     if ($c.state_housing.level -eq 'High') { $flags += "High state-housing concentration: $($c.state_housing.within_100m) Kāinga Ora parcels within 100 m" }
     if ($c.land -isnot [string] -and $null -ne $c.land.access_width_m -and $c.land.access_width_m -lt 3.5) { $flags += "Access only $($c.land.access_width_m) m wide: 1 rear dwelling only under the 3.5 m rule" }
     $pw = $c.power_lines; if ($pw -isnot [string] -and "$($pw.level)" -match 'Over site|corridor') { $flags += "High-voltage line: $($pw.level) ($($pw.line), $($pw.kv) kV). Building near it is restricted (AUP D26 National Grid Corridor)" }
+    if ($c.landslide) { $p | Add-Member landslide $c.landslide -Force; $sf = SlideFlag $c.landslide; if ($sf) { $flags += $sf } }
     $sl = $slopes[$p.id]; if ($sl) { $p | Add-Member slope $sl -Force; if ($sl.class -eq 'Steep') { $flags += "Steep site ($($sl.fall_m) m fall): budget for retaining and earthworks" } }
     # Auto-written summary (no model prose needed).
     $zs = ("$($c.zone)" -replace 'Residential - ', '' -replace ' Zone', '' -replace 'Terrace Housing and Apartment Building', 'THAB')
@@ -336,6 +361,7 @@ foreach ($id in $work) {
     $qs = @('What is the vendor''s price expectation?', 'Is the title freehold with no covenants limiting dwellings?')
     if ($ld -isnot [string] -and $ld.position -match '^Rear') { $qs += 'How wide is the driveway / access leg along its whole length?' }
     if ($p.flood) { $qs += 'What does the LIM say about flooding and overland flow?' }
+    if (SlideFlag $c.landslide) { $qs += 'Has a geotechnical report been done for the site (slope stability)?' }
     if ($p.consent) { $qs += 'Can you share the resource consent, conditions and lapse date?' }
     if ($p.decade_built -match '^199|^200') { $qs += 'What is the cladding, and is there a cavity / CCC?' }
     $p | Add-Member questions $qs -Force
@@ -352,6 +378,11 @@ foreach ($id in $work) {
 $carried = New-Object Collections.Generic.List[object]; $gone = @(); $soldOut = ToHash (ReadJson "$root\sold-outcomes.json").sold
 foreach ($p in @($prev.shortlist | Where-Object { $_ -and $_.id })) {
     $id = "$($p.id)"; if ($built[$id]) { continue }
+    # A landslide result looked up for this site since its record was built.
+    $cl = $checked[$id]; if ($cl -and $cl.landslide -and -not $p.checks_pending) {
+        $p | Add-Member landslide $cl.landslide -Force
+        $fl = @(@($p.flags) | Where-Object { $_ -and "$_" -notmatch $slideFlagRe }); $sf = SlideFlag $cl.landslide; if ($sf) { $fl += $sf }; $p | Add-Member flags @($fl) -Force
+    }
     $l = $attrs[$id]; if (-not $l) { $l = (GetJson "$API/listings/$id").data.attributes }
     if (-not $l) { $carried.Add($p); continue }   # lookup failed: keep it as it was, try again tomorrow
     if ($l.'listing-status' -eq 'active') {
