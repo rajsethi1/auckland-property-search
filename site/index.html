@@ -283,6 +283,9 @@ table.sch th, table.sch td { text-align: left; padding: 8px 6px; border-bottom: 
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 20px); background: var(--ink); color: var(--bg, #fff); padding: 10px 16px; border-radius: 999px; font-weight: 600; font-size: 14px; opacity: 0; pointer-events: none; transition: .2s; z-index: 2000; max-width: calc(100% - 32px) }
 #toast.on { opacity: 1; transform: translate(-50%, 0) }
 .zoomnote { background: #fff; padding: 4px 9px; border-radius: 8px; font-weight: 600; font-size: 12px; box-shadow: 0 1px 4px rgba(0,0,0,.25) }
+.maplegend { background: #fff; padding: 6px 10px; border-radius: 8px; font-size: 12px; box-shadow: 0 1px 4px rgba(0,0,0,.25); display: grid; gap: 3px; max-width: 220px }
+.maplegend span { display: flex; align-items: center; gap: 6px } .maplegend i { width: 14px; height: 10px; border-radius: 2px; display: inline-block }
+.maplegend small { color: #5a6563; line-height: 1.3 }
 
 /* Sign in */
 .authwrap { min-height: calc(100vh - 64px - 120px); display: grid; place-items: center; padding: 40px 20px; background: linear-gradient(160deg, #e3f2ef, #f6f7f8 60%) }
@@ -327,6 +330,6 @@ footer.site p { margin: 6px 0; max-width: 900px }
 <div class="savemenu" id="savemenu" role="dialog" aria-label="Save to a list" hidden></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://unpkg.com/esri-leaflet@3.0.12/dist/esri-leaflet.js"></script>
-<script src="app.js?v=13"></script>
+<script src="app.js?v=14"></script>
 </body>
 </html>

@@ -24,6 +24,11 @@ const rate = s => (s || 0) >= 60 ? "Strong" : (s || 0) >= 45 ? "Worth a look" : 
 const bandRank = { High: 3, Medium: 2, Low: 1 };
 const bestBand = list => { let b = null; [].concat(list || []).filter(s => s && s.band).forEach(s => { if (!b || bandRank[s.band] > bandRank[b]) b = s.band; }); return b; };
 const bandOk = (v, list) => !v || (v === "HM" ? ["High", "Medium"].includes(bestBand(list)) : bestBand(list) === v);
+// Landslide: the council class on the site (Auckland susceptibility maps; Christchurch Port Hills slope hazard areas on the
+// same scale). null = not checked yet or the lookup failed, which matches no landslide filter choice but Any.
+const SLIDE_RANK = { "None": 0, "Very Low": 1, "Low": 2, "Moderate": 3, "High": 4, "Very High": 5 };
+const slideOf = p => { const v = p.landslide && typeof p.landslide === "object" ? p.landslide.level : null; return v in SLIDE_RANK ? v : null; };
+const SLIDE_COLOR = { 3: "#e9a23b", 4: "#d4572a", 5: "#8e1b1b" };
 const ls = { get(key, d) { try { const v = localStorage.getItem(key); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { } } };
 
 // Aerial photo (Esri World Imagery) centred on a point; half = half-width in degrees of longitude.
@@ -43,7 +48,7 @@ const C = () => CITIES[CITY];
 
 // ---------- State ----------
 const S = { data: null, sites: [], byId: new Map(), subs: {}, subDistrict: new Map(), zones: {}, saved: new Map(), lists: [], api: false };
-const DEF = { lmin: "", lmax: "", bmin: "", ptype: [], ymin: "", pmin: "", pmax: "", label: [], zone: [], title: [], flood: "", power: "", sh: "", sec: "", pri: "", pos: "", train: false, isNew: false, topzone: false, list: "", subs: [], dom: "", checks: "" };
+const DEF = { lmin: "", lmax: "", bmin: "", ptype: [], ymin: "", pmin: "", pmax: "", label: [], zone: [], title: [], flood: "", power: "", slide: "", sh: "", sec: "", pri: "", pos: "", train: false, isNew: false, topzone: false, list: "", subs: [], dom: "", checks: "" };
 // Zone, property type, rating and title allow several choices (arrays); older saved filters held one string.
 const MULTI = ["zone", "ptype", "label", "title"];
 const normF = f => { const o = Object.assign({}, DEF, f || {}); MULTI.concat(["subs"]).forEach(key => { const v = o[key]; o[key] = Array.isArray(v) ? v.map(String) : v ? [String(v)] : []; }); return o; };
@@ -81,6 +86,8 @@ function match(p, f = F, q = Q) {
   const pl = p.power_lines?.level;
   if (f.power === "none" && pl && pl !== "None nearby") return false;
   if (f.power === "near" && !/Over|corridor|Within/.test(pl || "")) return false;
+  const sl = slideOf(p);
+  if (f.slide && (sl === null || (f.slide === "low" ? SLIDE_RANK[sl] >= 3 : SLIDE_RANK[sl] < (f.slide === "high" ? 4 : 3)))) return false;
   const sh = p.state_housing?.level;
   if (f.sh && (f.sh === "LM" ? !["Low", "Medium"].includes(sh) : sh !== f.sh)) return false;
   if (!bandOk(f.sec, p.schools?.secondary) || !bandOk(f.pri, p.schools?.primary)) return false;
@@ -130,6 +137,7 @@ function chips(p) {
   if (/plain|prone|hazard|management|assessment|inundation/i.test(p.flood || "")) c.push(`<span class="chip blue">${esc(p.flood.replace(/ \(.*\)/, ""))}</span>`);
   if ((p.transport?.train?.distance_m ?? 9e9) <= 1200) c.push(`<span class="chip accent">Train ${dist(p.transport.train.distance_m)}</span>`);
   if (topZones(p).length) c.push(`<span class="chip good">Top school zone</span>`);
+  if (SLIDE_RANK[slideOf(p)] >= 3) c.push(`<span class="chip warn">Landslide: ${esc(slideOf(p))}</span>`);
   if (p.checks_pending) c.push(`<span class="chip">Checks pending</span>`);
   if ((domOf(p) ?? 0) > 182) c.push(`<span class="chip warn">6+ months on market</span>`);
   [].concat(p.sale_type || []).filter(t => /Mortgagee|Estate|Private/.test(t)).forEach(t => c.push(`<span class="chip bad">${esc(t)}</span>`));
@@ -164,6 +172,9 @@ const CROSL = "https://services.arcgis.com/xdsHIIxuCWByZiCB/arcgis/rest/services
 const CCC = "https://gis.ccc.govt.nz/server/rest/services/OpenData/";
 const SDC = "https://services6.arcgis.com/Aa15joGcFNhhKYEJ/arcgis/rest/services/", WDC = "https://gisservices.waimakariri.govt.nz/arcgis/rest/services/";
 const SCHOOL_ZONES ="https://services.arcgis.com/XTtANUDT8Va4DLwI/arcgis/rest/services/NZ_School_Zone_boundaries/FeatureServer/0";
+// Christchurch slope hazard areas on the landslide scale (same ranking as check-site.ps1).
+const cccSlide = cat => /^(Cliff Collapse|Rockfall) Management Area 1|^Mass Movement Management Area 3/.test(cat || "") ? 5 : /Management Area 2$/.test(cat || "") ? 4 : 3;
+const slideName = r => Object.keys(SLIDE_RANK).find(k => SLIDE_RANK[k] === r) || "";
 const dotColor = l => ({ "Strong": "#1f7a4c", "Worth a look": "#c08000", "Marginal": "#8a9592" }[l] || "#75807d");
 const zoneColor = n => /Single House/.test(n) ? "#f3e2a9" : /Suburban/.test(n) ? "#f2c45a" : /Mixed Housing Urban/.test(n) ? "#e8964a" : /Terrace/.test(n) ? "#c0562f" : /Business|Centre/.test(n) ? "#8e6ac8" : /Rural|Countryside/.test(n) ? "#8fbf6b" : /Open Space/.test(n) ? "#4f9a5b" : /Large Lot/.test(n) ? "#e9dfc3" : "#9aa5a2";
 let maps = [];
@@ -197,13 +208,27 @@ function makeMap(el, { aerialFirst = false, floodOn = true } = {}) {
       style: f => { const t = String(f.properties.Type || ""), c = /High density/i.test(t) ? "#c0562f" : /Medium density|Medium Density/.test(t) ? "#e8964a" : /Density Transition/.test(t) ? "#f2c45a" : /Residential/.test(t) ? "#f3e2a9" : /Transport/.test(t) ? "#d9d9d9" : zoneColor(t); return { color: c, weight: 0.6, fillColor: c, fillOpacity: 0.3 }; } })
       .bindPopup(l => esc(l.feature.properties.Type || "Zone"))),
     "Special Character Areas": ccc("DistrictPlan/FeatureServer/59", "#a05ac8", 14),
-    "Historic heritage": ccc("DistrictPlanB/FeatureServer/32", "#b03a2e", 15)
+    "Historic heritage": ccc("DistrictPlanB/FeatureServer/32", "#b03a2e", 15),
+    // Port Hills slope hazard areas (cliff collapse, rockfall, mass movement, remaining slope instability). Selwyn and
+    // Waimakariri plans have no landslide overlay.
+    "Landslide": L.esri.featureLayer({ url: CCC + "DistrictPlanB/FeatureServer/69", minZoom: 13, where: "RemovedByPlanChangeIdentifier IS NULL", simplifyFactor: 0.5, precision: 6, fields: ["DPSlopeHazardID", "Category"],
+      style: f => { const c = SLIDE_COLOR[cccSlide(f.properties.Category)] || "#e9a23b"; return { color: c, weight: 1, fillColor: c, fillOpacity: 0.3 }; } })
+      .bindPopup(l => `<b>${esc(l.feature.properties.Category || "Slope hazard area")}</b><br>District Plan slope hazard · rated ${esc(slideName(cccSlide(l.feature.properties.Category)))}`)
   } : {
     "Flood plains": layer("Flood_Plains", "#1f6fd1", 14), "Flood prone areas": layer("Flood_Prone_Areas", "#4fa3e0", 14),
     "Flood sensitive areas": layer("Flood_Sensitive_Areas", "#9ccff0", 14), "Zoning (Unitary Plan)": zoning,
     "Special Character Areas": layer("Special_Character_Areas_Overlay_Residential_and_Business", "#a05ac8", 14),
     "Historic heritage": layer("Historic_Heritage_Overlay_Extent_of_Place", "#b03a2e", 15),
-    "National Grid corridor": layer("National_Grid_Corridor_Overlay", "#e5b153", 13)
+    "National Grid corridor": layer("National_Grid_Corridor_Overlay", "#e5b153", 13),
+    // Auckland Council landslide susceptibility, Moderate and worse: large-scale slope units from suburb zoom, the dense
+    // 32 m shallow-landslide cells from street zoom.
+    "Landslide": grp(
+      L.esri.featureLayer({ url: AC + "Large_Scale_Landslide_Susceptibility/FeatureServer/0", where: "SusceptibilityCode >= 3", minZoom: 14, simplifyFactor: 0.5, precision: 6, fields: ["OBJECTID", "SusceptibilityValue"],
+        style: f => { const c = SLIDE_COLOR[SLIDE_RANK[f.properties.SusceptibilityValue]] || "#e9a23b"; return { color: c, weight: 1.5, dashArray: "5 4", fillColor: c, fillOpacity: 0.15 }; } })
+        .bindPopup(l => `<b>Large-scale landslide: ${esc(l.feature.properties.SusceptibilityValue)}</b><br>Auckland Council susceptibility (deep-seated slides)`),
+      L.esri.featureLayer({ url: AC + "Shallow_Landslide_Susceptibility/FeatureServer/0", where: "SusceptibilityCode >= 3", minZoom: 16, precision: 6, fields: ["OBJECTID", "SusceptibilityValue"],
+        style: f => { const c = SLIDE_COLOR[SLIDE_RANK[f.properties.SusceptibilityValue]] || "#e9a23b"; return { stroke: false, fillColor: c, fillOpacity: 0.45 }; } })
+        .bindPopup(l => `<b>Shallow landslide: ${esc(l.feature.properties.SusceptibilityValue)}</b><br>Auckland Council susceptibility (surface slips)`))
   };
   // Kāinga Ora (state housing) land, from the national Crown property layer the hunt also counts.
   overlays["State housing (Kāinga Ora)"] = L.esri.featureLayer({ url: CROSL, minZoom: 14, simplifyFactor: 0.5, precision: 6, fields: ["OBJECTID", "Managed_By"],
@@ -260,7 +285,7 @@ function makeMap(el, { aerialFirst = false, floodOn = true } = {}) {
     "Zoning (Unitary Plan)": "Zoning (District Plan)", "Special Character Areas": "Residential character areas", "Historic heritage": "Heritage settings" } : {};
   L.control.layers({ "Street map": street, "Aerial photo": air }, Object.fromEntries(Object.entries(overlays).map(([key, v]) => [labels[key] || key, v])), { collapsed: true }).addTo(map);
   // Quick on/off buttons for the layers people use most.
-  const quick = [["Flood", ["Flood plains", "Flood prone areas"]], ["Zoning", ["Zoning (Unitary Plan)"]], ["School zones", ["Top-10 school zones"]], ["State housing", ["State housing (Kāinga Ora)"]], ["Stormwater", ["Stormwater pipes", "Stormwater manholes"]], ["Wastewater", ["Wastewater pipes", "Wastewater manholes"]]]
+  const quick = [["Flood", ["Flood plains", "Flood prone areas"]], ["Zoning", ["Zoning (Unitary Plan)"]], ["School zones", ["Top-10 school zones"]], ["State housing", ["State housing (Kāinga Ora)"]], ["Landslide", ["Landslide"]], ["Stormwater", ["Stormwater pipes", "Stormwater manholes"]], ["Wastewater", ["Wastewater pipes", "Wastewater manholes"]]]
     .filter(([, names]) => names.every(nm => overlays[nm]));
   const qc = L.control({ position: "topleft" });
   qc.onAdd = () => {
@@ -300,9 +325,17 @@ function makeMap(el, { aerialFirst = false, floodOn = true } = {}) {
   note.onAdd = () => L.DomUtil.create("div", "zoomnote");
   note.addTo(map);
   const pipesOn = () => map.hasLayer(overlays["Stormwater pipes"]) || map.hasLayer(overlays["Wastewater pipes"]);
+  const slideOn = () => map.hasLayer(overlays["Landslide"]), shallowWait = z => CITY !== "chc" && z < 16 && slideOn();
   const upd = () => { const d = note.getContainer(), z = map.getZoom();
-    d.textContent = z < 14 ? "Zoom in to see flood and zoning layers" : z < 16 ? "Zoom in further to see pipes" : "Zoom in further to see manholes";
-    d.style.display = z < 14 || (z < 17 && pipesOn()) ? "" : "none"; };
+    d.textContent = z < 14 ? "Zoom in to see flood, zoning and landslide layers" : z < 16 && pipesOn() ? "Zoom in further to see pipes" : shallowWait(z) ? "Zoom in further to see shallow-landslide areas" : "Zoom in further to see manholes";
+    d.style.display = z < 14 || (z < 17 && pipesOn()) || shallowWait(z) ? "" : "none"; };
+  // Landslide legend, shown while the layer is on.
+  const leg = L.control({ position: "bottomright" }); let legOn = false;
+  leg.onAdd = () => { const d = L.DomUtil.create("div", "maplegend");
+    d.innerHTML = `<b>${CITY === "chc" ? "Port Hills slope hazard" : "Landslide susceptibility"}</b>` + [3, 4, 5].map(r => `<span><i style="background:${SLIDE_COLOR[r]}"></i>${slideName(r)}</span>`).join("")
+      + `<small>${CITY === "chc" ? "Moderate = remaining slope instability or mass movement area 1" : "Dashed = large-scale; solid = shallow (zoom in)"}</small>`; return d; };
+  const legUpd = () => { const on = slideOn(); if (on && !legOn) leg.addTo(map); else if (!on && legOn) leg.remove(); legOn = on; };
+  map.on("overlayadd overlayremove", legUpd);
   map.on("zoomend overlayadd overlayremove", upd); upd();
   maps.push(map);
   return map;
@@ -651,6 +684,7 @@ function openDrawer() {
     <div class="fgroup"><h3>Site checks</h3>${seg("checks", [["", "Any"], ["done", "Checked"], ["pending", "Checks pending"]])}</div>
     <div class="fgroup"><h3>Flood</h3>${seg("flood", [["", "Any"], ["none", "No flood overlay"], ["yes", "Flood overlay"]])}</div>
     <div class="fgroup"><h3>Power lines</h3>${seg("power", [["", "Any"], ["none", "None nearby"], ["near", "Near or over site"]])}</div>
+    <div class="fgroup"><h3>Landslide</h3>${seg("slide", [["", "Any"], ["low", "Low or none"], ["mod", "Moderate+"], ["high", "High+"]])}</div>
     <div class="fgroup"><h3>Land and title</h3><div class="row2"><label class="f">Position${sel("pos", [["", "Any"], ["front", "Road front"], ["corner", "Corner site"], ["rear", "Rear site"]])}</label></div><h3 style="margin-top:12px">Title</h3>${mseg("title", titles.map(t => [t, t]))}</div>
     <div class="fgroup"><h3>Schools and neighbourhood</h3><div class="row2">
       <label class="f">Secondary school${sel("sec", [["", "Any"], ["High", "High"], ["Medium", "Medium"], ["Low", "Low"], ["HM", "High or Medium"]])}</label>
@@ -705,6 +739,16 @@ function svc(s) {
   return `${Math.round(s.distance_m)} m away${s.diameter_mm ? " · " + s.diameter_mm + " mm" : ""}`;
 }
 const dl = rows => `<dl class="dl">${rows.filter(r => r && r[1] != null && r[1] !== "").map(([a, b]) => `<div><dt>${a}</dt><dd>${b}</dd></div>`).join("")}</dl>`;
+// Landslide line for the property page: class, share of the site and the council's layer; "Not checked yet" until looked up.
+function slideText(p) {
+  const ls = p.landslide;
+  if (!ls || typeof ls !== "object") return "Not checked yet";
+  if (ls.level === "lookup-failed" || !(ls.level in SLIDE_RANK)) return "Lookup failed: check the council's hazard map";
+  const r = SLIDE_RANK[ls.level];
+  if (r === 0) return /^No landslide map/.test(ls.source || "") ? esc(ls.source) : "None mapped on the site";
+  const main = (ls.area ? `${esc(ls.area)} (${esc(ls.level)})` : esc(ls.level)) + (isNum(ls.pct) ? ` · ${ls.pct}% of site` : "");
+  return `<b style="color:${r >= 3 ? "var(--bad)" : "inherit"}">${main}</b>${r >= 3 ? "<br><small>Council will likely want a geotech report</small>" : ""}${ls.detail && !ls.area ? `<br><small class="muted">${esc(ls.detail)}</small>` : ""}`;
+}
 const bandChip = b => b ? `<span class="chip ${b === "High" ? "good" : b === "Medium" ? "warn" : "bad"}">${esc(b)}</span>` : "—";
 function sitePage(id) {
   const p = S.byId.get(String(id));
@@ -748,6 +792,7 @@ function sitePage(id) {
         ${topZones(p).map(z => `<p style="margin:12px 0 0"><span class="chip good">Top-10 zone</span> ${esc(z.name)} (NCEA L3 ${z.ncea_l3_pct}%)</p>`).join("")}</section>
       <section class="panel"><h2>Services, hazards and neighbourhood</h2>${dl([
         ["Wastewater", svc(p.services?.wastewater)], ["Stormwater", svc(p.services?.stormwater)], ["Flood", esc(p.flood || "No flood overlay on the site")],
+        ["Landslide", slideText(p)],
         ["High-voltage lines", pw && typeof pw === "object" ? esc(pw.level === "None nearby" ? "None nearby" : `${pw.level} · ${pw.line || ""} ${pw.kv ? pw.kv + " kV" : ""}`) : null],
         ["State housing nearby", sh && !sh.error ? `${esc(sh.level)} · ${sh.within_100m} within 100 m, ${sh.within_400m} within 400 m` : null]])}</section>
       ${g ? `<section class="panel"><h2>Growth outlook</h2><div class="pricebox"><div><span>Next 5 years (indicative)</span><b>${pct(g.outlook_5y_pct)}</b><small>range ${pct(g.outlook_low_pct)} to ${pct(g.outlook_high_pct)}</small></div>
